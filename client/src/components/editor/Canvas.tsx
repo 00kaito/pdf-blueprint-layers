@@ -135,8 +135,11 @@ export const Canvas = () => {
       .filter(o => o.id !== excludeId && o.type !== 'path' && !o.isFill && visible.has(o.layerId))
       .map(o => ({ x: o.x, y: o.y, width: o.width, height: o.height }));
   }, []);
-  const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
-  const pdfPage = usePdfPage(docState.pdfFile ? pdfDoc : null, uiState.currentPage, (page: PDFPageProxy) => {
+  // The doc is kept with the file it was loaded from: on a blueprint replacement react-pdf destroys
+  // the old document at once, before the new one loads, and its pages must not be rendered again.
+  const [loadedPdf, setLoadedPdf] = useState<{ file: unknown; doc: PDFDocumentProxy } | null>(null);
+  const pdfDoc = loadedPdf && docState.pdfFile && loadedPdf.file === docState.pdfFile ? loadedPdf.doc : null;
+  const pdfPage = usePdfPage(pdfDoc, uiState.currentPage, (page: PDFPageProxy) => {
     const [x1, y1, x2, y2] = page.view;
     const { vW, vH } = getVisualDimensions(x2 - x1, y2 - y1, page.rotate || 0);
     dispatch({ type: 'SET_PDF_DIMENSIONS', payload: { width: vW, height: vH } });
@@ -537,7 +540,7 @@ export const Canvas = () => {
         <div ref={containerRef} data-canvas-page className="relative shrink-0 shadow-lg origin-top-left bg-white m-auto" style={{ width: CANVAS_BASE_WIDTH * state.scale, minHeight: docState.pdfCanvasHeight * state.scale }}>
           {state.pdfFile ? (
             // Document only loads the file; the page is drawn by PdfPageCanvas (no blank frame on zoom).
-            <Document file={state.pdfFile} onLoadSuccess={setPdfDoc} loading={null} className="border border-border bg-white">
+            <Document file={state.pdfFile} onLoadSuccess={(doc: PDFDocumentProxy) => setLoadedPdf({ file: state.pdfFile, doc })} loading={null} className="border border-border bg-white">
               <PdfPageCanvas
                 page={pdfPage}
                 cssWidth={pageCssW}

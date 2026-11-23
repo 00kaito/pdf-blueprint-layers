@@ -54,7 +54,12 @@ export const PdfPageCanvas = ({ page, cssWidth, cssHeight, maxPixels, canvasRef,
     off.height = pxH;
     const ctx = off.getContext('2d', { alpha: false });
     if (!ctx) return;
-    let task: RenderTask | null = page.render({ canvas: off, canvasContext: ctx, viewport });
+    let task: RenderTask | null;
+    try {
+      task = page.render({ canvas: off, canvasContext: ctx, viewport });
+    } catch {
+      return; // the page's document was destroyed (file replaced): keep the previous pixels
+    }
     let cancelled = false;
     task.promise.then(() => {
       task = null;

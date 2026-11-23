@@ -19,8 +19,11 @@ export const OverlayDocument = () => {
   const { state: docState, dispatch } = useDocument();
   const { state: uiState } = useUI();
 
-  const [overlayPdf, setOverlayPdf] = useState<PDFDocumentProxy | null>(null);
-  const overlayPage = usePdfPage(docState.overlayPdfFile ? overlayPdf : null, uiState.currentPage);
+  // Kept with its file: a replaced overlay is destroyed by react-pdf before the new one loads.
+  const [loadedOverlay, setLoadedOverlay] = useState<{ file: unknown; doc: PDFDocumentProxy } | null>(null);
+  const overlayPdf = loadedOverlay && docState.overlayPdfFile && loadedOverlay.file === docState.overlayPdfFile
+    ? loadedOverlay.doc : null;
+  const overlayPage = usePdfPage(overlayPdf, uiState.currentPage);
 
   const isPanning = uiState.tool === 'pan-overlay';
   const storedOffset = docState.overlayOffset ?? { x: 0, y: 0 };
@@ -112,7 +115,7 @@ export const OverlayDocument = () => {
         }}
       >
         {/* Document only loads the file; PdfPageCanvas draws it without a blank frame on zoom. */}
-        <Document file={docState.overlayPdfFile} onLoadSuccess={setOverlayPdf} loading={null} className="bg-transparent">
+        <Document file={docState.overlayPdfFile} onLoadSuccess={(doc: PDFDocumentProxy) => setLoadedOverlay({ file: docState.overlayPdfFile, doc })} loading={null} className="bg-transparent">
           <PdfPageCanvas
             page={overlayPage}
             cssWidth={CANVAS_BASE_WIDTH * uiState.scale}

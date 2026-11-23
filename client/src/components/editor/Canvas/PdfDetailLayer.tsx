@@ -109,12 +109,17 @@ export const PdfDetailLayer = ({ page, scale, pageHeight, basePixelRatio, scroll
       off.height = Math.round(h * dpr);
       const ctx = off.getContext('2d');
       if (!ctx) return;
-      const task = page.render({
-        canvas: off,
-        canvasContext: ctx,
-        viewport,
-        transform: [1, 0, 0, 1, -x * dpr, -y * dpr],
-      });
+      let task: RenderTask;
+      try {
+        task = page.render({
+          canvas: off,
+          canvasContext: ctx,
+          viewport,
+          transform: [1, 0, 0, 1, -x * dpr, -y * dpr],
+        });
+      } catch {
+        return; // the page's document was destroyed (file replaced)
+      }
       taskRef.current = task;
       task.promise.then(() => {
         if (cancelled || taskRef.current !== task || scaleRef.current !== scale) return;
