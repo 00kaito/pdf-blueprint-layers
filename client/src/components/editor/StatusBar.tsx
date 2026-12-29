@@ -5,6 +5,7 @@ import {Button} from '@/components/ui/button';
 import {useDocument, useUI} from '@/lib/editor-context';
 import {formatFeet} from '@/core/measure';
 import {cn} from '@/lib/utils';
+import {AppVersion} from '@/components/AppVersion';
 import {DraftingAids} from './Toolbar/DraftingAids';
 
 /** What the plan's scale is needed for — shown where it is missing. */
@@ -29,11 +30,13 @@ export const StatusBar = ({ isSaving, isTech }: { isSaving?: boolean; isTech: bo
   return (
     <div
       className={cn(
-        "flex items-center gap-3 border-t border-border bg-card px-3 text-xs shrink-0 overflow-x-auto [scrollbar-width:none]",
+        "flex items-center border-t border-border bg-card text-xs shrink-0",
         touch ? "h-12" : "h-10"
       )}
       data-testid="status-bar"
     >
+    {/* Scrolls on a narrow screen; the version stays pinned at the right, outside it. */}
+    <div className="flex flex-1 min-w-0 h-full items-center gap-3 px-3 overflow-x-auto [scrollbar-width:none]">
       {!isTech && (
         <div className="flex items-center gap-1.5 shrink-0" title="New objects are added to this layer">
           <Layers className="h-3.5 w-3.5 text-muted-foreground" />
@@ -118,6 +121,9 @@ export const StatusBar = ({ isSaving, isTech }: { isSaving?: boolean; isTech: bo
           {isSaving ? 'Saving…' : 'All changes saved'}
         </span>
       )}
+
+    </div>
+    <AppVersion className="shrink-0 border-l border-border px-3" />
     </div>
   );
 };

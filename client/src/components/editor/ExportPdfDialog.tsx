@@ -65,7 +65,7 @@ export const ExportPdfDialog = () => {
   const { state: uiState } = useUI();
   const open = uiState.exportStep === 'dialog';
   const setStep = (step: typeof uiState.exportStep) => dispatch({ type: 'SET_EXPORT_STEP', payload: step });
-  const { labelFontSize, crop, includeCableSummary } = docState.exportSettings;
+  const { labelFontSize, crop, includeCableSummary, includeHiddenLayers } = docState.exportSettings;
   const pageW = CANVAS_BASE_WIDTH;
   const pageH = docState.pdfCanvasHeight;
   const setCrop = (value: ExportCrop | null) => dispatch({ type: 'SET_EXPORT_SETTINGS', payload: { crop: value } });
@@ -141,6 +141,18 @@ export const ExportPdfDialog = () => {
             <div className="space-y-0.5">
               <Label htmlFor="export-cable-summary" className="text-xs cursor-pointer">Include cable summary</Label>
               <p className="text-[10px] text-muted-foreground">Cable totals, legend and device schedule pages after the plan.</p>
+            </div>
+          </div>
+          <div className="flex items-start gap-2 pt-3">
+            <Checkbox
+              id="export-hidden-layers"
+              checked={!!includeHiddenLayers}
+              onCheckedChange={(checked) => dispatch({ type: 'SET_EXPORT_SETTINGS', payload: { includeHiddenLayers: checked === true } })}
+              data-testid="export-hidden-layers"
+            />
+            <div className="space-y-0.5">
+              <Label htmlFor="export-hidden-layers" className="text-xs cursor-pointer">Include hidden layers (switched off)</Label>
+              <p className="text-[10px] text-muted-foreground">Every layer becomes a PDF layer. Hidden ones are added switched off, so they can be turned on in the PDF viewer.</p>
             </div>
           </div>
           <div className="space-y-2 pt-3">

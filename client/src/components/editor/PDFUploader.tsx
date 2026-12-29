@@ -18,6 +18,7 @@ import { Link } from 'wouter';
 import { AdminBackup } from './AdminBackup';
 import { ImportedPeople } from './ImportedPeople';
 import { InstallAppButton } from '@/components/InstallApp';
+import { AppVersion } from '@/components/AppVersion';
 
 
 /** Original upload name from the file response (`Content-Disposition: inline; filename*=UTF-8''…`). */
@@ -429,6 +430,9 @@ export const PDFUploader = () => {
           </div>
         </DialogContent>
       </Dialog>
+      <footer className="mt-auto pt-6 text-center">
+        <AppVersion />
+      </footer>
     </div>
   );
 };

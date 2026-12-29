@@ -9,6 +9,9 @@ COPY package*.json ./
 # Install all dependencies (including devDeps for build)
 RUN npm ci
 
+# git: the build reads the app version (commit count) from the repository
+RUN apk add --no-cache git
+
 # Copy source code
 COPY . .
 

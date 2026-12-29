@@ -185,6 +185,8 @@ export type DocumentState = {
     crop?: ExportCrop | null;
     /** Append the cable summary, legend and device schedule pages (off unless ticked). */
     includeCableSummary?: boolean;
+    /** Export hidden layers too, as PDF layers switched off (otherwise they are left out). */
+    includeHiddenLayers?: boolean;
   };
   /** Legacy: icons older projects kept inline. Moved into the shared icon library on open (useLegacyIconMigration). */
   customIcons: { id: string; url: string; name: string }[];

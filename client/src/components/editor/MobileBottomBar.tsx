@@ -36,6 +36,7 @@ import { MobileJumperChip, useObjectJumpers } from './MobileJumpers';
 import { gatedStatus, jumperTitle } from '@/core/jumpers';
 import type { CableSpec, EditorObject } from '@/lib/types';
 import { cn } from '@/lib/utils';
+import { AppVersion } from '@/components/AppVersion';
 
 /** Shapes from the desktop toolbar offered on the phone (same icon types). */
 const SHAPES = [
@@ -243,6 +244,7 @@ export const MobileBottomBar: React.FC = () => {
   return (
     <>
       <div className="shrink-0 bg-background border-t border-border shadow-[0_-4px_12px_rgba(0,0,0,0.06)] relative z-10 px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] space-y-2" data-testid="mobile-bar">
+        <AppVersion className="pointer-events-none absolute right-2 -top-5 rounded bg-background/80 px-1 text-[10px] leading-4" />
         {moving && selectedObject ? (
           <div className="flex items-center gap-2 h-14">
             <Move className="h-5 w-5 text-primary shrink-0" />

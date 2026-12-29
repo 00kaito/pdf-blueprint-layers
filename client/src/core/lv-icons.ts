@@ -41,6 +41,10 @@ export const LV_ICONS: Record<string, { label: string; d: string }> = {
     label: 'Face Panel / Access Control',
     d: 'M5 2h14v20H5z M9.5 9a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0 M8 17a4 4 0 0 1 8 0 M10 19.5h4',
   },
+  'rfid-antenna': {
+    label: 'RFID Antenna',
+    d: 'M2 2h20v20H2z M7 7a7 7 0 0 0 0 10 M9.5 9.5a3.5 3.5 0 0 0 0 5 M12 11.5v1 M14.5 9.5a3.5 3.5 0 0 1 0 5 M17 7a7 7 0 0 1 0 10',
+  },
   speaker: {
     label: 'Speaker',
     d: 'M3 9h4l5-5v16l-5-5H3z M16 9a4 4 0 0 1 0 6 M19 6a8 8 0 0 1 0 12',

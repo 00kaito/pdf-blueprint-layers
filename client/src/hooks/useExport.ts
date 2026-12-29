@@ -7,6 +7,7 @@ import {
     LineCapStyle,
     PDFDocument,
     PDFPage,
+    PDFRef,
     PDFName,
     PDFStream,
     popGraphicsState,
@@ -33,6 +34,15 @@ import {paperSizePt} from '@/core/paper';
 import type {ExportCrop} from '@/lib/types';
 import {useCurrentUser} from '@/hooks/useAuth';
 import {useManualSave} from '@/hooks/useManualSave';
+import {createLayerSet, registerEmbeddedLayers, sourceLayerNames} from '@/core/pdf-layers';
+import {attachPlanData, buildPlanData} from '@/core/pdf-plan-data';
+import {transferAnnotations, transferViewports} from '@/core/pdf-page-transfer';
+
+/** PDF layer ids of the plan's extras (app layers use their own ids). */
+const OVERLAY_LAYER = 'pbl:overlay';
+const COVERAGE_LAYER = 'pbl:coverage';
+const ROUTES_LAYER = 'pbl:cable-routes';
+const JUMPERS_LAYER = 'pbl:jumpers';
 
 const toSafeFileName = (name: string) =>
   name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/\.(pdf|zip)$/i, '').trim();
@@ -63,12 +73,13 @@ const cropPageToPaper = async (pdfDoc: PDFDocument, pageIndex: number, crop: Exp
   const s = Math.min(sheetW / embedded.width, sheetH / embedded.height);
   const sheet = pdfDoc.insertPage(pageIndex, [sheetW, sheetH]);
   sheet.setRotation(degrees(rotation));
-  sheet.drawPage(embedded, {
-    x: (sheetW - embedded.width * s) / 2,
-    y: (sheetH - embedded.height * s) / 2,
-    width: embedded.width * s,
-    height: embedded.height * s,
-  });
+  const offsetX = (sheetW - embedded.width * s) / 2;
+  const offsetY = (sheetH - embedded.height * s) / 2;
+  sheet.drawPage(embedded, { x: offsetX, y: offsetY, width: embedded.width * s, height: embedded.height * s });
+  // The blueprint's measuring scale and annotations, moved and scaled with the drawing.
+  const transform = { originX: box.left, originY: box.bottom, scale: s, offsetX, offsetY };
+  transferViewports(page, sheet, transform);
+  transferAnnotations(page, sheet, transform);
   pdfDoc.removePage(pageIndex + 1);
 };
 
@@ -225,9 +236,27 @@ export const useExport = () => {
     const helveticaBoldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
 
     const layerOrderById = Object.fromEntries(docState.layers.map(l => [l.id, l.order]));
-    const sortedObjects = [...docState.objects].sort((a, b) => 
+    const sortedObjects = [...docState.objects].sort((a, b) =>
       (layerOrderById[a.layerId] ?? 0) - (layerOrderById[b.layerId] ?? 0)
     );
+
+    // PDF layers: the blueprint's own stay; each app layer (and the overlay, coverage, routes,
+    // jumpers) becomes one more, so they can be switched in any PDF viewer.
+    const sourceLayers = sourceLayerNames(pdfDoc);
+    const visibleLayerIds = new Set(docState.layers.filter(l => l.visible).map(l => l.id));
+    const exportedLayers = docState.layers.filter(l => l.visible || docState.exportSettings.includeHiddenLayers);
+    const exportedLayerIds = new Set(exportedLayers.map(l => l.id));
+    const pdfLayers = createLayerSet(pdfDoc, 'PDF Blueprint Layers');
+    const overlayOcg = docState.overlayPdfFile
+      ? pdfLayers.add(OVERLAY_LAYER, `Overlay: ${docState.overlayPdfFile.name}`, { visible: true, kind: 'overlay' })
+      : null;
+    for (const l of [...exportedLayers].sort((a, b) => b.order - a.order)) {
+      pdfLayers.add(l.id, l.name, { visible: l.visible, kind: 'layer' });
+    }
+    pdfLayers.add(COVERAGE_LAYER, 'Camera coverage', { visible: uiState.showCameraCoverage, kind: 'coverage' });
+    pdfLayers.add(ROUTES_LAYER, 'Cable routes', { visible: uiState.showCableRoutes, kind: 'cable-routes' });
+    pdfLayers.add(JUMPERS_LAYER, 'Jumpers', { visible: uiState.showJumpers, kind: 'jumpers' });
+    let overlayRef: PDFRef | null = null;
 
     // Overlay PDF Pass: Draw the overlay if one exists
     if (docState.overlayPdfFile) {
@@ -279,6 +308,7 @@ export const useExport = () => {
           
           const { x: pCx, y: pCy } = getPhysicalCoords(vCx, vCy, pW, pH, pageRotation);
           
+          pdfLayers.begin(page, OVERLAY_LAYER);
           page.pushOperators(
             pushGraphicsState(),
             translate(pCx, pCy),
@@ -296,173 +326,177 @@ export const useExport = () => {
           });
           
           page.pushOperators(popGraphicsState());
+          pdfLayers.end(page, OVERLAY_LAYER);
+          overlayRef = embeddedPage.ref;
        } catch (e) {
           console.error("[Export] Failed to embed overlay PDF:", e);
        }
     }
 
-    // Camera coverage and cable routes under the devices, as on screen.
+    // Camera coverage, cable routes and jumpers under the devices, as on screen. Always drawn, each
+    // in its own PDF layer, switched on as on screen.
     const planPainter = makePlanPainter(page, vW / CANVAS_BASE_WIDTH, pW, pH, pageRotation);
-    if (uiState.showCameraCoverage) {
-      const shown = new Set(docState.layers.filter(l => l.visible).map(l => l.id));
-      drawCameraCoverage(planPainter, docState.objects, shown, feetPerUnit(docState.measureCalibration), uiState.coverageSolid);
-    }
-    if (uiState.showCableRoutes) drawCableRoutes(planPainter, docState.cableRoutes, docState.objects);
-    if (uiState.showJumpers) {
-      drawJumpers(planPainter, docState.objects, new Set(docState.layers.filter(l => l.visible).map(l => l.id)), uiState.jumperFilter);
-    }
+    pdfLayers.wrap(page, COVERAGE_LAYER, () =>
+      drawCameraCoverage(planPainter, docState.objects, visibleLayerIds, feetPerUnit(docState.measureCalibration), uiState.coverageSolid));
+    pdfLayers.wrap(page, ROUTES_LAYER, () => drawCableRoutes(planPainter, docState.cableRoutes, docState.objects));
+    pdfLayers.wrap(page, JUMPERS_LAYER, () => drawJumpers(planPainter, docState.objects, visibleLayerIds, uiState.jumperFilter));
     const idfColorOf = idfColorResolver(docState.objects, docState.cableRoutes);
 
     // Pass 1: Draw non-text objects (images, icons, paths)
     for (const obj of sortedObjects) {
        const layer = docState.layers.find(l => l.id === obj.layerId);
-       if (!layer?.visible) continue;
+       if (!layer || !exportedLayerIds.has(layer.id)) continue;
        if (obj.type === 'text') continue; // Handle text in second pass
+       pdfLayers.begin(page, layer.id);
+       try {
 
-       const scaleFactor = vW / CANVAS_BASE_WIDTH;
-       const scaledWidth = obj.width * scaleFactor;
-       const scaledHeight = obj.height * scaleFactor;
-       
-       if (obj.type === 'path' && obj.pathData) {
-          const commands = obj.pathData.split(' ');
-          // Coverage areas dashed, as on screen.
-          const dashArray = isCoverageArea(obj) ? [6 * scaleFactor, 4 * scaleFactor] : undefined;
-          if (commands.length >= 3) {
-             if (commands[0] === 'M') {
-                 const { x, y } = getPhysicalCoords(parseFloat(commands[1]) * scaleFactor, parseFloat(commands[2]) * scaleFactor, pW, pH, pageRotation);
-                 page.moveTo(x, y);
-             }
-             for (let i = 3; i < commands.length; i+=3) {
-                 if (commands[i] === 'L') {
-                     const { x, y } = getPhysicalCoords(parseFloat(commands[i+1]) * scaleFactor, parseFloat(commands[i+2]) * scaleFactor, pW, pH, pageRotation);
-                     page.drawLine({
-                         start: { x: page.getX(), y: page.getY() },
-                         end: { x, y },
-                         thickness: (obj.strokeWidth || 2) * scaleFactor,
-                         color: obj.color ? hexToRgb(obj.color) : hexToRgb('#000000'),
-                         dashArray,
-                     });
-                     page.moveTo(x, y);
-                 }
-             }
-          }
-          continue;
-       }
-
-       const vCx = (obj.x * scaleFactor) + scaledWidth / 2;
-       const vCy = (obj.y * scaleFactor) + scaledHeight / 2;
-       const { x: pCx, y: pCy } = getPhysicalCoords(vCx, vCy, pW, pH, pageRotation);
-       const totalRotation = pageRotation - (obj.rotation || 0);
-       
-       page.pushOperators(
-         pushGraphicsState(),
-         translate(pCx, pCy),
-         rotateDegrees(totalRotation),
-         translate(-scaledWidth / 2, -scaledHeight / 2)
-       );
-       
-       if (obj.type === 'image' && obj.content) {
-          try {
-            let contentToEmbed = obj.content;
-            if (obj.content.startsWith('data:image/svg+xml')) {
-                contentToEmbed = await svgToPng(obj.content, scaledWidth, scaledHeight, obj.color);
-            } else if (obj.isFill && obj.color) {
-                // The fill may have been recoloured after it was created.
-                contentToEmbed = await tintImage(obj.content, obj.color);
+         const scaleFactor = vW / CANVAS_BASE_WIDTH;
+         const scaledWidth = obj.width * scaleFactor;
+         const scaledHeight = obj.height * scaleFactor;
+         
+         if (obj.type === 'path' && obj.pathData) {
+            const commands = obj.pathData.split(' ');
+            // Coverage areas dashed, as on screen.
+            const dashArray = isCoverageArea(obj) ? [6 * scaleFactor, 4 * scaleFactor] : undefined;
+            if (commands.length >= 3) {
+               if (commands[0] === 'M') {
+                   const { x, y } = getPhysicalCoords(parseFloat(commands[1]) * scaleFactor, parseFloat(commands[2]) * scaleFactor, pW, pH, pageRotation);
+                   page.moveTo(x, y);
+               }
+               for (let i = 3; i < commands.length; i+=3) {
+                   if (commands[i] === 'L') {
+                       const { x, y } = getPhysicalCoords(parseFloat(commands[i+1]) * scaleFactor, parseFloat(commands[i+2]) * scaleFactor, pW, pH, pageRotation);
+                       page.drawLine({
+                           start: { x: page.getX(), y: page.getY() },
+                           end: { x, y },
+                           thickness: (obj.strokeWidth || 2) * scaleFactor,
+                           color: obj.color ? hexToRgb(obj.color) : hexToRgb('#000000'),
+                           dashArray,
+                       });
+                       page.moveTo(x, y);
+                   }
+               }
             }
-            const image = contentToEmbed.startsWith('data:image/png') 
-                ? await pdfDoc.embedPng(contentToEmbed) 
-                : await pdfDoc.embedJpg(contentToEmbed);
+            continue;
+         }
 
-            const ratio = Math.min(scaledWidth / image.width, scaledHeight / image.height);
-            const finalW = image.width * ratio;
-            const finalH = image.height * ratio;
-            
-            page.drawImage(image, {
-              x: (scaledWidth - finalW) / 2,
-              y: (scaledHeight - finalH) / 2,
-              width: finalW,
-              height: finalH,
-              opacity: (obj.opacity ?? 1) * (layer.opacity ?? 1) * lvIconOpacity(obj),
-            });
-          } catch (e) { console.error("Embed fail", e); }
-       } else if (obj.type === 'icon') {
-          const color = obj.color ? hexToRgb(obj.color) : hexToRgb('#ef4444');
-          const minSide = Math.min(scaledWidth, scaledHeight);
-          const offX = (scaledWidth - minSide) / 2;
-          const offY = (scaledHeight - minSide) / 2;
+         const vCx = (obj.x * scaleFactor) + scaledWidth / 2;
+         const vCy = (obj.y * scaleFactor) + scaledHeight / 2;
+         const { x: pCx, y: pCy } = getPhysicalCoords(vCx, vCy, pW, pH, pageRotation);
+         const totalRotation = pageRotation - (obj.rotation || 0);
+         
+         page.pushOperators(
+           pushGraphicsState(),
+           translate(pCx, pCy),
+           rotateDegrees(totalRotation),
+           translate(-scaledWidth / 2, -scaledHeight / 2)
+         );
+         
+         if (obj.type === 'image' && obj.content) {
+            try {
+              let contentToEmbed = obj.content;
+              if (obj.content.startsWith('data:image/svg+xml')) {
+                  contentToEmbed = await svgToPng(obj.content, scaledWidth, scaledHeight, obj.color);
+              } else if (obj.isFill && obj.color) {
+                  // The fill may have been recoloured after it was created.
+                  contentToEmbed = await tintImage(obj.content, obj.color);
+              }
+              const image = contentToEmbed.startsWith('data:image/png') 
+                  ? await pdfDoc.embedPng(contentToEmbed) 
+                  : await pdfDoc.embedJpg(contentToEmbed);
 
-          const lvIcon = LV_ICONS[obj.content || ''];
-          if (obj.content === BLINDSPOT_ICON) {
-             drawBlindspot(page, scaledWidth, scaledHeight, obj.color || BLINDSPOT_COLOR, (obj.opacity ?? 1) * (layer.opacity ?? 1), scaleFactor);
-          } else if (lvIcon) {
-             // SVG grid (y down) scaled into the square box; pdf-lib flips y, so the origin is the box's top-left.
-             // Line width is in grid units, keeping the on-screen stroke proportion.
-             page.drawSvgPath(lvIcon.d, {
-                x: offX, y: offY + minSide, scale: minSide / LV_ICON_GRID,
-                borderColor: color, borderWidth: 2, borderLineCap: LineCapStyle.Round,
-                borderOpacity: (obj.opacity ?? 1) * (layer.opacity ?? 1) * lvIconOpacity(obj),
-             });
-          } else if (obj.content === 'circle') {
-             page.drawEllipse({ x: scaledWidth / 2, y: scaledHeight / 2, xScale: minSide / 2, yScale: minSide / 2, borderColor: color, borderWidth: 2 });
-          } else {
-             const pathData = buildIconPath(obj.content || 'square', scaledWidth, scaledHeight, minSide, offX, offY);
-             if (pathData) page.drawSvgPath(pathData, { borderColor: color, borderWidth: 2 });
-             if (obj.content === 'camera') {
-                page.drawEllipse({ x: scaledWidth / 2, y: offY + minSide * 0.4, xScale: minSide * 0.25, yScale: minSide * 0.25, borderColor: color, borderWidth: 2 });
-             }
-          }
-       }
-       page.pushOperators(popGraphicsState());
-       if (obj.type === 'icon' || obj.type === 'image') {
-          drawObjectLvMarks(planPainter, obj, helveticaBoldFont, idfColorOf(obj), pageRotation);
-       }
-
-       const label = objectLabel(obj, uiState.showMountHeights);
-       const labelText = label ? pdfSafeText(helveticaFont, label) : '';
-       if (labelText) {
-          const labelFontSize = docState.exportSettings.labelFontSize * scaleFactor;
-          const textWidth = helveticaFont.widthOfTextAtSize(labelText, labelFontSize);
-          const boxWidth = textWidth + labelFontSize;
-          const { centerX, baselineY } = getLabelAnchor(
-            obj.labelPosition ?? DEFAULT_LABEL_POSITION,
-            { cx: vCx, cy: vCy, width: scaledWidth, height: scaledHeight },
-            boxWidth,
-            labelFontSize,
-            obj.labelOffset && { x: obj.labelOffset.x * scaleFactor, y: obj.labelOffset.y * scaleFactor },
-          );
-
-          if (obj.labelOffset) {
-            // Dashed leader line in the object's colour from the object to its dragged label.
-            const leader = getLeaderLine(
-              { cx: vCx, cy: vCy, w: scaledWidth, h: scaledHeight },
-              { cx: centerX, cy: baselineY - labelFontSize / 4, w: boxWidth, h: labelFontSize * 1.5 },
-              labelFontSize * 0.3,
-            );
-            if (leader) {
-              page.drawLine({
-                start: getPhysicalCoords(leader.from.x, leader.from.y, pW, pH, pageRotation),
-                end: getPhysicalCoords(leader.to.x, leader.to.y, pW, pH, pageRotation),
-                thickness: Math.max(0.3, labelFontSize * 0.08),
-                color: hexToRgb(obj.color || '#000000'),
-                dashArray: [labelFontSize * 0.4, labelFontSize * 0.3],
-                opacity: layer.opacity ?? 1,
+              const ratio = Math.min(scaledWidth / image.width, scaledHeight / image.height);
+              const finalW = image.width * ratio;
+              const finalH = image.height * ratio;
+              
+              page.drawImage(image, {
+                x: (scaledWidth - finalW) / 2,
+                y: (scaledHeight - finalH) / 2,
+                width: finalW,
+                height: finalH,
+                opacity: (obj.opacity ?? 1) * (layer.opacity ?? 1) * lvIconOpacity(obj),
               });
+            } catch (e) { console.error("Embed fail", e); }
+         } else if (obj.type === 'icon') {
+            const color = obj.color ? hexToRgb(obj.color) : hexToRgb('#ef4444');
+            const minSide = Math.min(scaledWidth, scaledHeight);
+            const offX = (scaledWidth - minSide) / 2;
+            const offY = (scaledHeight - minSide) / 2;
+
+            const lvIcon = LV_ICONS[obj.content || ''];
+            if (obj.content === BLINDSPOT_ICON) {
+               drawBlindspot(page, scaledWidth, scaledHeight, obj.color || BLINDSPOT_COLOR, (obj.opacity ?? 1) * (layer.opacity ?? 1), scaleFactor);
+            } else if (lvIcon) {
+               // SVG grid (y down) scaled into the square box; pdf-lib flips y, so the origin is the box's top-left.
+               // Line width is in grid units, keeping the on-screen stroke proportion.
+               page.drawSvgPath(lvIcon.d, {
+                  x: offX, y: offY + minSide, scale: minSide / LV_ICON_GRID,
+                  borderColor: color, borderWidth: 2, borderLineCap: LineCapStyle.Round,
+                  borderOpacity: (obj.opacity ?? 1) * (layer.opacity ?? 1) * lvIconOpacity(obj),
+               });
+            } else if (obj.content === 'circle') {
+               page.drawEllipse({ x: scaledWidth / 2, y: scaledHeight / 2, xScale: minSide / 2, yScale: minSide / 2, borderColor: color, borderWidth: 2 });
+            } else {
+               const pathData = buildIconPath(obj.content || 'square', scaledWidth, scaledHeight, minSide, offX, offY);
+               if (pathData) page.drawSvgPath(pathData, { borderColor: color, borderWidth: 2 });
+               if (obj.content === 'camera') {
+                  page.drawEllipse({ x: scaledWidth / 2, y: offY + minSide * 0.4, xScale: minSide * 0.25, yScale: minSide * 0.25, borderColor: color, borderWidth: 2 });
+               }
             }
-          }
-          // Anchor corners are computed in visual space and mapped individually, so the label stays
-          // on the chosen side on rotated pages too.
-          const boxCorner = getPhysicalCoords(centerX - boxWidth / 2, baselineY + labelFontSize / 2, pW, pH, pageRotation);
-          const textStart = getPhysicalCoords(centerX - textWidth / 2, baselineY, pW, pH, pageRotation);
-          
-          page.drawRectangle({
-             x: boxCorner.x, y: boxCorner.y, 
-             width: boxWidth, height: labelFontSize * 1.5,
-             color: hexToRgb('#ffffff'), opacity: 0.6, rotate: degrees(pageRotation),
-          });
-          page.drawText(labelText, {
-             x: textStart.x, y: textStart.y, size: labelFontSize, font: helveticaFont, color: hexToRgb('#000000'), rotate: degrees(pageRotation),
-          });
+         }
+         page.pushOperators(popGraphicsState());
+         if (obj.type === 'icon' || obj.type === 'image') {
+            drawObjectLvMarks(planPainter, obj, helveticaBoldFont, idfColorOf(obj), pageRotation);
+         }
+
+         const label = objectLabel(obj, uiState.showMountHeights);
+         const labelText = label ? pdfSafeText(helveticaFont, label) : '';
+         if (labelText) {
+            const labelFontSize = docState.exportSettings.labelFontSize * scaleFactor;
+            const textWidth = helveticaFont.widthOfTextAtSize(labelText, labelFontSize);
+            const boxWidth = textWidth + labelFontSize;
+            const { centerX, baselineY } = getLabelAnchor(
+              obj.labelPosition ?? DEFAULT_LABEL_POSITION,
+              { cx: vCx, cy: vCy, width: scaledWidth, height: scaledHeight },
+              boxWidth,
+              labelFontSize,
+              obj.labelOffset && { x: obj.labelOffset.x * scaleFactor, y: obj.labelOffset.y * scaleFactor },
+            );
+
+            if (obj.labelOffset) {
+              // Dashed leader line in the object's colour from the object to its dragged label.
+              const leader = getLeaderLine(
+                { cx: vCx, cy: vCy, w: scaledWidth, h: scaledHeight },
+                { cx: centerX, cy: baselineY - labelFontSize / 4, w: boxWidth, h: labelFontSize * 1.5 },
+                labelFontSize * 0.3,
+              );
+              if (leader) {
+                page.drawLine({
+                  start: getPhysicalCoords(leader.from.x, leader.from.y, pW, pH, pageRotation),
+                  end: getPhysicalCoords(leader.to.x, leader.to.y, pW, pH, pageRotation),
+                  thickness: Math.max(0.3, labelFontSize * 0.08),
+                  color: hexToRgb(obj.color || '#000000'),
+                  dashArray: [labelFontSize * 0.4, labelFontSize * 0.3],
+                  opacity: layer.opacity ?? 1,
+                });
+              }
+            }
+            // Anchor corners are computed in visual space and mapped individually, so the label stays
+            // on the chosen side on rotated pages too.
+            const boxCorner = getPhysicalCoords(centerX - boxWidth / 2, baselineY + labelFontSize / 2, pW, pH, pageRotation);
+            const textStart = getPhysicalCoords(centerX - textWidth / 2, baselineY, pW, pH, pageRotation);
+            
+            page.drawRectangle({
+               x: boxCorner.x, y: boxCorner.y, 
+               width: boxWidth, height: labelFontSize * 1.5,
+               color: hexToRgb('#ffffff'), opacity: 0.6, rotate: degrees(pageRotation),
+            });
+            page.drawText(labelText, {
+               x: textStart.x, y: textStart.y, size: labelFontSize, font: helveticaFont, color: hexToRgb('#000000'), rotate: degrees(pageRotation),
+            });
+         }
+       } finally {
+         pdfLayers.end(page, layer.id);
        }
     }
 
@@ -470,7 +504,7 @@ export const useExport = () => {
     for (const obj of sortedObjects) {
        if (obj.type !== 'text' || !obj.content) continue;
        const layer = docState.layers.find(l => l.id === obj.layerId);
-       if (!layer?.visible) continue;
+       if (!layer || !exportedLayerIds.has(layer.id)) continue;
 
        const scaleFactor = vW / CANVAS_BASE_WIDTH;
        const scaledWidth = obj.width * scaleFactor;
@@ -484,7 +518,7 @@ export const useExport = () => {
        
        const maxWidth = scaledWidth - (padding * 2);
        const words = obj.content.split(' ');
-       const lines = [];
+       const lines: string[] = [];
        let currentLine = '';
 
        for (const word of words) {
@@ -499,7 +533,7 @@ export const useExport = () => {
        }
        if (currentLine) lines.push(currentLine);
 
-       lines.forEach((line, index) => {
+       pdfLayers.wrap(page, layer.id, () => lines.forEach((line, index) => {
          // Adjusting yOffset to match browser rendering more closely
          // Changing 0.85 to 0.75 to lift the text slightly
          const yOffset = padding + (index + 0.75) * scaledFontSize;
@@ -520,8 +554,18 @@ export const useExport = () => {
              opacity: (obj.opacity ?? 1) * (layer.opacity ?? 1),
            });
          }
-       });
+       }));
     }
+
+    pdfLayers.finish();
+    if (overlayRef && overlayOcg) registerEmbeddedLayers(pdfDoc, overlayRef, overlayOcg, `${docState.overlayPdfFile?.name ?? 'Overlay'} layers`);
+
+    // The plan's data travels with the PDF (attachment): enough to import the project back, or to
+    // build its 3D view, from the PDF alone. Built before the crop, which replaces the page.
+    const planData = buildPlanData({
+      doc: docState, projectName, layerIds: exportedLayerIds, sourcePage: page,
+      sourcePageNumber: uiState.currentPage, pageIndex: uiState.currentPage - 1, sourceLayers,
+    });
 
     if (docState.exportSettings.crop) {
       await cropPageToPaper(pdfDoc, uiState.currentPage - 1, docState.exportSettings.crop);
@@ -534,6 +578,7 @@ export const useExport = () => {
       });
     }
 
+    await attachPlanData(pdfDoc, planData);
     const pdfBytes = await pdfDoc.save();
     const name = toSafeFileName(fileName ?? '') || projectName || 'edited-document';
     saveAs(new Blob([pdfBytes], { type: 'application/pdf' }), `${name}.pdf`);
