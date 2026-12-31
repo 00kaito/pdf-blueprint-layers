@@ -220,7 +220,10 @@ const RULE = rgb(0.85, 0.86, 0.88);
 
 type Col = { title: string; w: number; align?: 'right' };
 
-/** Appends the cable summary, legend and device schedule pages. */
+/**
+ * Appends the cable summary, legend and device schedule pages. Only objects passing `include` are listed
+ * and counted; runs, IDF names and colours still use the whole plan, so they match the drawing.
+ */
 export const appendLvPages = (
   pdfDoc: PDFDocument,
   fonts: { regular: PDFFont; bold: PDFFont },
@@ -228,16 +231,27 @@ export const appendLvPages = (
     projectName: string; objects: EditorObject[]; routes: CableRoute[];
     calibration: MeasureCalibration | null; settings: LvSettings;
     customIcons: { url: string; name: string }[];
+    include?: (o: EditorObject) => boolean;
   },
 ) => {
-  const { objects, routes, calibration, settings } = data;
-  const jumpers = allJumpers(objects);
-  if (!objects.some(isCableDevice) && getRacks(objects).length === 0 && jumpers.length === 0) return;
+  const { objects, routes, calibration, settings, include = () => true } = data;
+  const allLinks = allJumpers(objects);
+  const jumpers = allLinks.filter(l => include(l.from) && include(l.to));
+  const listed = objects.filter(include);
+  if (!listed.some(isCableDevice) && getRacks(listed).length === 0 && jumpers.length === 0) return;
 
   // Progress with the shown statuses: an object waits for its jumpers before it counts as pulled.
-  const summary = buildCableSummary(withShownStatuses(objects), routes, calibration, settings);
-  const waiting = objectsWaitingForJumpers(jumpers);
+  const summary = buildCableSummary(withShownStatuses(objects), routes, calibration, settings, include);
+  const waiting = objectsWaitingForJumpers(allLinks);
   const racks = getRacks(objects);
+  // A rack left out of the export is still shown when listed devices run to it.
+  const listedRackIds = new Set(getRacks(listed).map(r => r.id));
+  const rackRows = summary.racks.filter(r => r.rackId === null || r.devices > 0 || listedRackIds.has(r.rackId));
+  const shownRackIds = new Set([
+    ...rackRows.map(r => r.rackId),
+    ...listed.filter(isCableDevice).map(o => summary.runs.get(o.id)?.rackId),
+  ]);
+  const legendRacks = racks.filter(r => shownRackIds.has(r.id));
   const colors = rackColorMap(objects);
   const names = defaultObjectNames(objects, data.customIcons);
   const safe = (t: string, bold = false) => pdfSafeText(bold ? fonts.bold : fonts.regular, t);
@@ -322,7 +336,7 @@ export const appendLvPages = (
     summary.hasScale && r.cables.CAT6.feet > 0 ? String(Math.ceil(r.cables.CAT6.feet / settings.boxLengthFt)) : '-',
   ];
   table(rackCols, [
-    ...summary.racks.map(r => ({ cells: rackCells(r), dot: r.rackId ? colors.get(r.rackId) : undefined })),
+    ...rackRows.map(r => ({ cells: rackCells(r), dot: r.rackId ? colors.get(r.rackId) : undefined })),
     { cells: rackCells(summary.total), bold: true },
   ]);
   if (types.some(t => summary.removed[t].count > 0)) {
@@ -358,13 +372,13 @@ export const appendLvPages = (
 
   // Legend
   heading('Legend');
-  ensure(16 * (racks.length + PLAN_CHANGES.length + 2));
+  ensure(16 * (legendRacks.length + PLAN_CHANGES.length + 2));
   const legendRow = (draw: (x: number, cy: number) => void, label: string) => {
     draw(M, y + 3);
     text(label, M + 34, { size: 8.5 });
     y -= 14;
   };
-  for (const r of racks) {
+  for (const r of legendRacks) {
     const c = hexToRgb(colors.get(r.id)!);
     legendRow((x, cy) => page.drawLine({ start: { x, y: cy }, end: { x: x + 24, y: cy }, thickness: 2, color: c }),
       `${rackLabel(racks, r.id)} — cable routes and devices home-running to it`);
@@ -384,7 +398,7 @@ export const appendLvPages = (
   text('Device schedule', M, { size: 16, bold: true });
   y -= 22;
   const rackOrder = new Map(racks.map((r, i) => [r.id, i]));
-  const devices = objects.filter(isCableDevice).map(o => {
+  const devices = listed.filter(isCableDevice).map(o => {
     const run = summary.runs.get(o.id);
     const feet = run && hasCables(o) ? runFeet(run, o, calibration, settings) : null;
     return { o, name: o.name || names.get(o.id) || '', run, feet };

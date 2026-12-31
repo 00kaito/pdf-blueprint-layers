@@ -34,9 +34,10 @@ import {paperSizePt} from '@/core/paper';
 import type {ExportCrop} from '@/lib/types';
 import {useCurrentUser} from '@/hooks/useAuth';
 import {useManualSave} from '@/hooks/useManualSave';
+import {toast} from '@/hooks/use-toast';
 import {createLayerSet, registerEmbeddedLayers, sourceLayerNames} from '@/core/pdf-layers';
 import {attachPlanData, buildPlanData} from '@/core/pdf-plan-data';
-import {transferAnnotations, transferViewports} from '@/core/pdf-page-transfer';
+import {embedOverlayPage, transferAnnotations, transferViewports} from '@/core/pdf-page-transfer';
 
 /** PDF layer ids of the plan's extras (app layers use their own ids). */
 const OVERLAY_LAYER = 'pbl:overlay';
@@ -220,7 +221,7 @@ export const useExport = () => {
   const projectName = toSafeFileName(projects?.find(p => p.id === docState.projectId)?.name || docState.pdfFile?.name || '');
 
   /** Exports the current page; `fileName` (without .pdf) defaults to the project name. */
-  const handleFlattenAndDownload = useCallback(async (fileName?: string) => {
+  const handleFlattenAndDownload = useCallback(async (fileName?: string, includePlanData = false) => {
     if (!docState.pdfFile) return;
 
     const arrayBuffer = await docState.pdfFile.arrayBuffer();
@@ -235,17 +236,16 @@ export const useExport = () => {
     const helveticaFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
     const helveticaBoldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
 
-    const layerOrderById = Object.fromEntries(docState.layers.map(l => [l.id, l.order]));
-    const sortedObjects = [...docState.objects].sort((a, b) =>
-      (layerOrderById[a.layerId] ?? 0) - (layerOrderById[b.layerId] ?? 0)
-    );
-
     // PDF layers: the blueprint's own stay; each app layer (and the overlay, coverage, routes,
     // jumpers) becomes one more, so they can be switched in any PDF viewer.
-    const sourceLayers = sourceLayerNames(pdfDoc);
+    const sourceLayers = includePlanData ? sourceLayerNames(pdfDoc) : [];
     const visibleLayerIds = new Set(docState.layers.filter(l => l.visible).map(l => l.id));
     const exportedLayers = docState.layers.filter(l => l.visible || docState.exportSettings.includeHiddenLayers);
-    const exportedLayerIds = new Set(exportedLayers.map(l => l.id));
+    const layersById = new Map(exportedLayers.map(l => [l.id, l]));
+    const exportedObjects = docState.objects.filter(o => layersById.has(o.layerId));
+    const sortedObjects = [...exportedObjects].sort((a, b) =>
+      layersById.get(a.layerId)!.order - layersById.get(b.layerId)!.order
+    );
     const pdfLayers = createLayerSet(pdfDoc, 'PDF Blueprint Layers');
     const overlayOcg = docState.overlayPdfFile
       ? pdfLayers.add(OVERLAY_LAYER, `Overlay: ${docState.overlayPdfFile.name}`, { visible: true, kind: 'overlay' })
@@ -263,19 +263,12 @@ export const useExport = () => {
        try {
           const overlayBuffer = await docState.overlayPdfFile.arrayBuffer();
           // Embed the page matching the current view (or the first page if overlay is shorter)
-          const tempDoc = await PDFDocument.load(overlayBuffer, { ignoreEncryption: true });
-          const overlayPageCount = tempDoc.getPageCount();
-          const pageIndex = Math.min(uiState.currentPage - 1, overlayPageCount - 1);
-          
-          const overlaySourcePage = tempDoc.getPages()[pageIndex];
-          const overlayRotation = overlaySourcePage.getRotation().angle;
+          const { embeddedPage, rotation: overlayRotation } = await embedOverlayPage(pdfDoc, overlayBuffer, uiState.currentPage);
           const isOverlayRotated = overlayRotation === 90 || overlayRotation === 270;
           
-          const [embeddedPage] = await pdfDoc.embedPdf(overlayBuffer, [pageIndex]);
           // drawPage({ opacity }) only sets the fill alpha (ca), so the blueprint's lines (stroke
           // alpha, CA) stayed opaque, and the overlay's own graphics states could override it anyway.
           // Making the embedded page a transparency group lets one alpha apply to it as a whole.
-          await embeddedPage.embed();
           const overlayXObject = pdfDoc.context.lookup(embeddedPage.ref);
           if (overlayXObject instanceof PDFStream) {
             overlayXObject.dict.set(PDFName.of('Group'), pdfDoc.context.obj({ Type: 'Group', S: 'Transparency' }));
@@ -330,6 +323,10 @@ export const useExport = () => {
           overlayRef = embeddedPage.ref;
        } catch (e) {
           console.error("[Export] Failed to embed overlay PDF:", e);
+          toast({
+            variant: 'destructive', title: 'Overlay left out of the PDF',
+            description: 'The overlay could not be added. If it is password-protected or encrypted, upload an unprotected copy.',
+          });
        }
     }
 
@@ -344,8 +341,7 @@ export const useExport = () => {
 
     // Pass 1: Draw non-text objects (images, icons, paths)
     for (const obj of sortedObjects) {
-       const layer = docState.layers.find(l => l.id === obj.layerId);
-       if (!layer || !exportedLayerIds.has(layer.id)) continue;
+       const layer = layersById.get(obj.layerId)!;
        if (obj.type === 'text') continue; // Handle text in second pass
        pdfLayers.begin(page, layer.id);
        try {
@@ -503,8 +499,7 @@ export const useExport = () => {
     // Pass 2: Draw Text objects on top of everything
     for (const obj of sortedObjects) {
        if (obj.type !== 'text' || !obj.content) continue;
-       const layer = docState.layers.find(l => l.id === obj.layerId);
-       if (!layer || !exportedLayerIds.has(layer.id)) continue;
+       const layer = layersById.get(obj.layerId)!;
 
        const scaleFactor = vW / CANVAS_BASE_WIDTH;
        const scaledWidth = obj.width * scaleFactor;
@@ -560,12 +555,13 @@ export const useExport = () => {
     pdfLayers.finish();
     if (overlayRef && overlayOcg) registerEmbeddedLayers(pdfDoc, overlayRef, overlayOcg, `${docState.overlayPdfFile?.name ?? 'Overlay'} layers`);
 
-    // The plan's data travels with the PDF (attachment): enough to import the project back, or to
-    // build its 3D view, from the PDF alone. Built before the crop, which replaces the page.
-    const planData = buildPlanData({
-      doc: docState, projectName, layerIds: exportedLayerIds, sourcePage: page,
-      sourcePageNumber: uiState.currentPage, pageIndex: uiState.currentPage - 1, sourceLayers,
-    });
+    // The optional attachment describes the original coordinates, before crop replaces the page.
+    const planData = includePlanData ? buildPlanData({
+      doc: { ...docState, layers: exportedLayers, objects: exportedObjects },
+      allObjects: docState.objects,
+      projectName, sourcePage: page, sourceLayers,
+      sourcePageNumber: uiState.currentPage, pageIndex: uiState.currentPage - 1,
+    }) : null;
 
     if (docState.exportSettings.crop) {
       await cropPageToPaper(pdfDoc, uiState.currentPage - 1, docState.exportSettings.crop);
@@ -573,7 +569,7 @@ export const useExport = () => {
 
     if (docState.exportSettings.includeCableSummary) {
       appendLvPages(pdfDoc, { regular: helveticaFont, bold: helveticaBoldFont }, {
-        projectName, objects: docState.objects, routes: docState.cableRoutes,
+        projectName, objects: docState.objects, include: o => layersById.has(o.layerId), routes: docState.cableRoutes,
         calibration: docState.measureCalibration, settings: docState.lvSettings, customIcons: docState.customIcons,
       });
     }

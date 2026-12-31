@@ -14,7 +14,7 @@ export const PBL_ID = PDFName.of('PBL_Id');
 
 const N = {
   OCProperties: PDFName.of('OCProperties'), OCGs: PDFName.of('OCGs'), D: PDFName.of('D'), Order: PDFName.of('Order'),
-  OFF: PDFName.of('OFF'), Properties: PDFName.of('Properties'), Resources: PDFName.of('Resources'), XObject: PDFName.of('XObject'),
+  ON: PDFName.of('ON'), OFF: PDFName.of('OFF'), Properties: PDFName.of('Properties'), Resources: PDFName.of('Resources'), XObject: PDFName.of('XObject'),
   Type: PDFName.of('Type'), OCG: PDFName.of('OCG'), Name: PDFName.of('Name'),
 };
 
@@ -38,7 +38,7 @@ const ocProperties = (doc: PDFDocument) => {
     d = doc.context.obj({});
     ocp.set(N.D, d);
   }
-  return { ocgs: arrayIn(doc, ocp, N.OCGs), order: arrayIn(doc, d, N.Order), off: arrayIn(doc, d, N.OFF) };
+  return { ocgs: arrayIn(doc, ocp, N.OCGs), order: arrayIn(doc, d, N.Order), on: arrayIn(doc, d, N.ON), off: arrayIn(doc, d, N.OFF) };
 };
 
 const isOcg = (doc: PDFDocument, ref: unknown): ref is PDFRef => {
@@ -60,7 +60,7 @@ export type PdfLayerSet = {
 };
 
 /** Key of `ocg` in the page's /Properties, added when missing. */
-const propertyKey = (doc: PDFDocument, page: PDFPage, ocg: PDFRef): string => {
+const propertyKey = (doc: PDFDocument, page: PDFPage, ocg: PDFRef): PDFName => {
   const res = page.node.Resources() ?? (() => {
     const r = doc.context.obj({});
     page.node.set(N.Resources, r);
@@ -71,20 +71,21 @@ const propertyKey = (doc: PDFDocument, page: PDFPage, ocg: PDFRef): string => {
     props = doc.context.obj({});
     res.set(N.Properties, props);
   }
-  for (const [k, v] of props.entries()) if (v === ocg) return k.decodeText();
-  let i = 1;
-  while (props.has(PDFName.of(`pbl${i}`))) i++;
-  props.set(PDFName.of(`pbl${i}`), ocg);
-  return `pbl${i}`;
+  // The OCG number gives repeat draws a stable key without scanning all page properties.
+  let i = ocg.objectNumber;
+  let key = PDFName.of(`pbl${i}`);
+  while (props.has(key) && props.get(key) !== ocg) key = PDFName.of(`pbl${++i}`);
+  if (!props.has(key)) props.set(key, ocg);
+  return key;
 };
 
 export const createLayerSet = (doc: PDFDocument, groupTitle: string): PdfLayerSet => {
-  const { ocgs, order, off } = ocProperties(doc);
+  const { ocgs, order, on, off } = ocProperties(doc);
   const byId = new Map<string, PDFRef>();
   const added: PDFRef[] = [];
 
   const begin = (page: PDFPage, ocg: PDFRef) =>
-    page.pushOperators(PDFOperator.of(PDFOperatorNames.BeginMarkedContentSequence, [PDFName.of('OC'), PDFName.of(propertyKey(doc, page, ocg))]));
+    page.pushOperators(PDFOperator.of(PDFOperatorNames.BeginMarkedContentSequence, [PDFName.of('OC'), propertyKey(doc, page, ocg)]));
   const end = (page: PDFPage) => page.pushOperators(PDFOperator.of(PDFOperatorNames.EndMarkedContent));
 
   return {
@@ -99,7 +100,8 @@ export const createLayerSet = (doc: PDFDocument, groupTitle: string): PdfLayerSe
         PBL_Id: PDFHexString.fromText(id),
       }));
       ocgs.push(ref);
-      if (!visible) off.push(ref);
+      // Explicit ON also works when the blueprint uses /BaseState /OFF.
+      (visible ? on : off).push(ref);
       byId.set(id, ref);
       added.push(ref);
       return ref;

@@ -1,4 +1,4 @@
-import {PDFArray, PDFDict, PDFName, PDFNumber, PDFPage, PDFRef} from 'pdf-lib';
+import {PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFPage, PDFRef} from 'pdf-lib';
 
 /**
  * What a cropped sheet takes over from the plan page it replaces. The crop draws part of the page,
@@ -75,6 +75,18 @@ export const transferViewports = (from: PDFPage, to: PDFPage, t: PageTransform) 
     out.push(copy);
   }
   if (out.length) to.node.set(N.VP, ctx.obj(out));
+};
+
+/**
+ * Embeds the overlay's page `pageNumber` (its last page when it is shorter) into `target`. Throws for an
+ * encrypted overlay: pdf-lib cannot decrypt it, so its page would come out blank or garbled.
+ */
+export const embedOverlayPage = async (target: PDFDocument, overlay: ArrayBuffer | Uint8Array, pageNumber: number) => {
+  const pages = (await PDFDocument.load(overlay)).getPages();
+  const source = pages[Math.min(pageNumber, pages.length) - 1];
+  const embeddedPage = await target.embedPage(source);
+  await embeddedPage.embed();
+  return { embeddedPage, rotation: source.getRotation().angle };
 };
 
 /** Annotations whose whole geometry is their /Rect (others would land in the wrong place). */

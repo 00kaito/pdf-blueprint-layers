@@ -9,13 +9,12 @@ COPY package*.json ./
 # Install all dependencies (including devDeps for build)
 RUN npm ci
 
-# git: the build reads the app version (commit count) from the repository
-RUN apk add --no-cache git
-
 # Copy source code
 COPY . .
 
-# Build the project
+# Optional version metadata for Vite, without copying Git history.
+ARG APP_VERSION
+ARG APP_COMMIT
 RUN npm run build
 
 # Stage 2: Runner

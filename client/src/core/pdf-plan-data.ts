@@ -1,9 +1,9 @@
-import {AFRelationship, decodePDFRawStream, PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber, PDFPage, PDFRawStream, PDFString} from 'pdf-lib';
+import {AFRelationship, decodePDFRawStream, PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber, PDFPage, PDFRawStream, PDFRef, PDFString} from 'pdf-lib';
 import type {DocumentState, EditorObject, ExportCrop} from '@/lib/types';
 import {CANVAS_BASE_WIDTH} from './constants';
 import {feetPerUnit} from './measure';
 import {MOUNT_CEILING, mountHeightIn, objectTypeName} from './lv-icons';
-import {cameraSpec, isCamera} from './camera-coverage';
+import {cameraSpec, isCamera, pathPoints} from './camera-coverage';
 import {computeCableRuns, getRacks, isCableDevice, runFeet} from './cable-routing';
 import {getVisualDimensions} from './pdf-math';
 import {APP_COMMIT, APP_VERSION} from '@/lib/version';
@@ -51,14 +51,16 @@ export const readViewports = (page: PDFPage): PdfViewport[] => {
 };
 
 /** Fields left out of the PDF: server links (photos), people's ids and internal threads. */
-const PRIVATE_FIELDS = ['photos', 'photoBy', 'comments', 'techRequest', 'requestResult', 'editedBy', 'statusUpdatedBy', 'changeUpdatedBy'] as const;
+const PRIVATE_FIELDS = ['photos', 'photoBy', 'comments', 'notes', 'issueDescription', 'changeNote', 'techRequest', 'requestResult', 'editedBy', 'statusUpdatedBy', 'changeUpdatedBy'] as const;
 
 /** Object content the PDF can carry: icon keys and inline images; links to the server are dropped. */
 const portableContent = (c: string | undefined) => (c && /^(blob:|\/api\/|https?:)/.test(c) ? undefined : c);
 
 const sanitize = (o: EditorObject): EditorObject => {
-  const copy: EditorObject = { ...o, content: portableContent(o.content) };
+  const copy: EditorObject = { ...o, content: o.type === 'image' ? portableContent(o.content) : o.content };
   for (const f of PRIVATE_FIELDS) delete (copy as Record<string, unknown>)[f];
+  // Jumpers carry their own issue text and author.
+  if (o.jumpers) copy.jumpers = o.jumpers.map(({ issueDescription: _issue, statusUpdatedBy: _by, ...jumper }) => jumper);
   return copy;
 };
 
@@ -116,25 +118,18 @@ export type PlanData = {
   project: Pick<DocumentState, 'layers' | 'objects' | 'cableRoutes' | 'measureCalibration' | 'lvSettings' | 'exportSettings' | 'autoNumbering' | 'overlayOpacity' | 'overlayOffset'> & { projectName: string };
 };
 
-/** "M x y L x y …" → points. */
-const pathPoints = (d: string) => {
-  const t = d.split(/\s+/);
-  const pts: { x: number; y: number }[] = [];
-  for (let i = 0; i + 2 < t.length; i += 3) if (t[i] === 'M' || t[i] === 'L') pts.push({ x: +t[i + 1], y: +t[i + 2] });
-  return pts;
-};
-
 export const buildPlanData = (input: {
+  /** Only the layers and objects selected for this export. */
   doc: DocumentState;
+  /** The whole plan, for the cable runs: a device may home-run to a rack that is not exported. */
+  allObjects?: EditorObject[];
   projectName: string;
-  /** Layers exported (the others are left out of the PDF and of its data). */
-  layerIds: Set<string>;
   sourcePage: PDFPage;
   sourcePageNumber: number;
   pageIndex: number;
   sourceLayers: string[];
 }): PlanData => {
-  const { doc, layerIds, sourcePage } = input;
+  const { doc, sourcePage } = input;
   const { width: pW, height: pH } = sourcePage.getSize();
   const rotation = sourcePage.getRotation().angle;
   const { vW, vH } = getVisualDimensions(pW, pH, rotation);
@@ -143,9 +138,8 @@ export const buildPlanData = (input: {
   const ft = (v: number) => (fpu === null ? 0 : Math.round(v * fpu * 1000) / 1000);
   const ceiling = doc.lvSettings.ceilingHeightFt ?? null;
 
-  const layers = doc.layers.filter(l => layerIds.has(l.id));
-  const objects = doc.objects.filter(o => layerIds.has(o.layerId));
-  const runs = computeCableRuns(objects, doc.cableRoutes);
+  const { layers, objects } = doc;
+  const runs = fpu === null ? null : computeCableRuns(input.allObjects ?? objects, doc.cableRoutes);
   const racks = new Set(getRacks(objects).map(r => r.id));
 
   const devices: PlanData3dDevice[] = fpu === null ? [] : objects
@@ -153,7 +147,7 @@ export const buildPlanData = (input: {
     .map(o => {
       const h = racks.has(o.id) ? undefined : mountHeightIn(o);
       const inCeiling = h === MOUNT_CEILING;
-      const run = runs.get(o.id);
+      const run = runs?.get(o.id);
       return {
         id: o.id,
         name: o.name ?? '',
@@ -202,7 +196,10 @@ export const buildPlanData = (input: {
       objects: objects.map(sanitize),
       cableRoutes: doc.cableRoutes,
       measureCalibration: doc.measureCalibration,
-      lvSettings: { ...doc.lvSettings },
+      lvSettings: {
+        ...doc.lvSettings,
+        cableDefaults: Object.fromEntries(Object.entries(doc.lvSettings.cableDefaults).filter(([key]) => portableContent(key))),
+      },
       exportSettings: doc.exportSettings,
       autoNumbering: doc.autoNumbering,
       overlayOpacity: doc.overlayOpacity,
@@ -211,27 +208,55 @@ export const buildPlanData = (input: {
   };
 };
 
-/** Attaches the plan data to the PDF (shown in the viewer's attachments panel, too). */
-export const attachPlanData = (pdf: PDFDocument, data: PlanData) =>
-  pdf.attach(new TextEncoder().encode(JSON.stringify(data)), PLAN_DATA_FILE, {
+const attachmentNames = (pdf: PDFDocument) => pdf.catalog.lookupMaybe(PDFName.of('Names'), PDFDict)
+  ?.lookupMaybe(PDFName.of('EmbeddedFiles'), PDFDict)
+  ?.lookupMaybe(PDFName.of('Names'), PDFArray);
+
+const isPlanFile = (name: unknown) =>
+  (name instanceof PDFString || name instanceof PDFHexString) && name.decodeText() === PLAN_DATA_FILE;
+
+/** Replace all previous copies of our attachment, or remove them for a drawing-only export. */
+export const attachPlanData = async (pdf: PDFDocument, data: PlanData | null) => {
+  const names = attachmentNames(pdf);
+  if (names) {
+    const associated = pdf.catalog.lookupMaybe(PDFName.of('AF'), PDFArray);
+    for (let i = names.size() - 2; i >= 0; i -= 2) {
+      if (!isPlanFile(names.lookup(i))) continue;
+      const ref = names.get(i + 1);
+      const spec = names.lookup(i + 1);
+      names.remove(i + 1);
+      names.remove(i);
+      if (associated) {
+        for (let j = associated.size() - 1; j >= 0; j--) {
+          if (associated.get(j) === ref) associated.remove(j);
+        }
+      }
+      // pdf-lib also writes orphaned objects. Remove the old JSON bytes, not just the index entry.
+      if (spec instanceof PDFDict && spec.get(PDFName.of('Type')) === PDFName.of('Filespec')) {
+        const stream = spec.lookupMaybe(PDFName.of('EF'), PDFDict)?.get(PDFName.of('F'));
+        if (stream instanceof PDFRef && pdf.context.lookup(stream) instanceof PDFRawStream) pdf.context.delete(stream);
+        if (ref instanceof PDFRef) pdf.context.delete(ref);
+      }
+    }
+  }
+  if (!data) return;
+  await pdf.attach(new TextEncoder().encode(JSON.stringify(data)), PLAN_DATA_FILE, {
     mimeType: 'application/json',
     description: 'PDF Blueprint Layers: plan data (layers, devices, heights, cables, 3D scene)',
     afRelationship: AFRelationship.Data,
     creationDate: new Date(),
     modificationDate: new Date(),
   });
+};
 
 /** The plan data attached to a PDF exported by this app, or null. */
 export const readPlanData = async (bytes: ArrayBuffer | Uint8Array): Promise<PlanData | null> => {
   const pdf = await PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false });
-  const names = pdf.catalog.lookupMaybe(PDFName.of('Names'), PDFDict)
-    ?.lookupMaybe(PDFName.of('EmbeddedFiles'), PDFDict)
-    ?.lookupMaybe(PDFName.of('Names'), PDFArray);
+  const names = attachmentNames(pdf);
   if (!names) return null;
-  for (let i = 0; i + 1 < names.size(); i += 2) {
-    const name = names.lookup(i);
-    const fileName = name instanceof PDFString || name instanceof PDFHexString ? name.decodeText() : '';
-    if (fileName !== PLAN_DATA_FILE) continue;
+  // Older exports could append multiple versions. Prefer the last one.
+  for (let i = names.size() - 2; i >= 0; i -= 2) {
+    if (!isPlanFile(names.lookup(i))) continue;
     const spec = names.lookup(i + 1, PDFDict);
     const stream = spec.lookupMaybe(PDFName.of('EF'), PDFDict)?.lookup(PDFName.of('F'));
     if (!(stream instanceof PDFRawStream)) return null;

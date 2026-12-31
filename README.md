@@ -14,6 +14,8 @@ Requires Docker Desktop (or Docker Engine with the Compose plugin).
 docker compose up -d --build
 ```
 
+To display a release version in Docker, set `APP_VERSION` and `APP_COMMIT` before building. Without them the footer shows `dev`. Local builds outside Docker still use the Git revision.
+
 - App: **http://localhost:5000**
 - PostgreSQL: `localhost:5435` (user `user`, password `password`, db `pdf_blueprint`)
 
@@ -241,7 +243,8 @@ Files are served with `X-Content-Type-Options: nosniff`; SVG images additionally
 - **Export Project Files (.zip)** (main menu, or the download button on a project in the list) — exported by the server, complete and portable: the plan with every layer / object / property, the PDF and overlay, photos and images as files, the icon library and the project name. People appear only as usernames: no accounts, passwords or e-mails.
 - **Import from ZIP** — the server creates a new project (a copy, if the project already exists here) owned by the importer and stores its files; it is all or nothing (a failed import leaves nothing behind), and only PDFs and images keep their file type (anything else is stored as plain bytes). From **this** server (same server id) people and access stay as they were. From **another** server a *Who is who?* dialog asks, for each person in the ZIP, which account here they are (same-name accounts are suggested, never applied silently) and whether to share the project with them. Accounts are never created. People left without an account stay in the plan and are listed in the project's **Share** dialog, where they can be linked to an account (and given access) later. Older in-browser ZIPs (`project.json` + `document.pdf`, inlined photos) are imported too. `.json` files and unpacked folders still open in the browser as a new, unsaved project.
 - **Admin: Export / Import all projects** — the same format for the whole server (re-importing skips projects that exist). Works on any server, also a fresh install with its own admin: one full import, or each project ZIP, brings back every project.
-- **Flatten & download PDF** — draws all objects and labels into the PDF (white label backgrounds, configurable label font size, optional crop and cable summary page) for printing or sharing. Jumpers are drawn as on screen (with *Show all jumpers* on: the filtered types); the cable summary adds jumper tables (not counted in the IDF totals) and marks objects still waiting for a jumper.
+- **Export PDF** creates switchable layers with optional cropping and a cable summary. The summary includes devices on exported layers. Select *Include hidden layers* to include those devices and add their layers switched off. The jumper tables list devices waiting for a jumper and keep jumper counts separate from IDF totals.
+- **Attach project data (JSON)** adds device details, routes and 3D data for the exported layers, including objects outside the print crop. The choice resets for each export. The app removes its previous plan attachment when re-exporting a PDF. Notes, issue descriptions, change notes, comments and photos are excluded from the JSON.
 
 ---
 

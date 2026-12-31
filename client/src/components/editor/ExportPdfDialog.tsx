@@ -71,17 +71,22 @@ export const ExportPdfDialog = () => {
   const setCrop = (value: ExportCrop | null) => dispatch({ type: 'SET_EXPORT_SETTINGS', payload: { crop: value } });
   const [name, setName] = useState(projectName);
   const [busy, setBusy] = useState(false);
+  // This choice applies only to the current export, never to the shared project.
+  const [includePlanData, setIncludePlanData] = useState(false);
   // Every opening starts from the project name — coming back from adjusting the crop keeps the typed one.
   const prevStepRef = useRef(uiState.exportStep);
   useEffect(() => {
-    if (uiState.exportStep === 'dialog' && prevStepRef.current === 'closed') setName(projectName);
+    if (uiState.exportStep === 'dialog' && prevStepRef.current === 'closed') {
+      setName(projectName);
+      setIncludePlanData(false);
+    }
     prevStepRef.current = uiState.exportStep;
   }, [uiState.exportStep, projectName]);
 
   const exportPdf = async () => {
     setBusy(true);
     try {
-      await handleFlattenAndDownload(name.trim() || projectName);
+      await handleFlattenAndDownload(name.trim() || projectName, includePlanData);
       setStep('closed');
     } finally {
       setBusy(false);
@@ -96,10 +101,10 @@ export const ExportPdfDialog = () => {
 
   return (
     <Dialog open={open} onOpenChange={(o) => setStep(o ? 'dialog' : 'closed')}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md">
         <DialogHeader>
           <DialogTitle>Export PDF</DialogTitle>
-          <DialogDescription>Flattened blueprint with its layers.</DialogDescription>
+          <DialogDescription>Export the blueprint with switchable PDF layers.</DialogDescription>
         </DialogHeader>
         <form onSubmit={(e) => { e.preventDefault(); if (!busy) exportPdf(); }} className="space-y-2">
           <Label htmlFor="export-file-name" className="text-xs">File name</Label>
@@ -153,6 +158,18 @@ export const ExportPdfDialog = () => {
             <div className="space-y-0.5">
               <Label htmlFor="export-hidden-layers" className="text-xs cursor-pointer">Include hidden layers (switched off)</Label>
               <p className="text-[10px] text-muted-foreground">Every layer becomes a PDF layer. Hidden ones are added switched off, so they can be turned on in the PDF viewer.</p>
+            </div>
+          </div>
+          <div className="flex items-start gap-2 pt-3">
+            <Checkbox
+              id="export-plan-data"
+              checked={includePlanData}
+              onCheckedChange={(checked) => setIncludePlanData(checked === true)}
+              data-testid="export-plan-data"
+            />
+            <div className="space-y-0.5">
+              <Label htmlFor="export-plan-data" className="text-xs cursor-pointer">Attach project data (JSON)</Label>
+              <p className="text-[10px] text-muted-foreground">Recipients can read device details, cable routes and objects on exported layers, including those outside the crop.</p>
             </div>
           </div>
           <div className="space-y-2 pt-3">
